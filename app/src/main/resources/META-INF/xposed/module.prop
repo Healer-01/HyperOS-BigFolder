@@ -1,0 +1,6 @@
+minApiVersion=102
+targetApiVersion=102
+staticScope=true
+exceptionMode=protective
+autoHotReload=false
+description=HyperOS 4 大文件夹 4×4 / 4×2 布局扩展与独立桌面增强（动态适配系统桌面更新）

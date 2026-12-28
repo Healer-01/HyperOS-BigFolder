@@ -1,0 +1,2 @@
+-keep class com.healer.hyperos.bigfolder.hook.** { *; }
+-keep class io.github.libxposed.** { *; }

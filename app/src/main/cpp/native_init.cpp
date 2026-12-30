@@ -10,7 +10,7 @@
 
 namespace {
 
-using HookFunType = int (*)(void* func, void* replace, void** backup);
+using HookFunType = bigfolder::HookFunType;
 using UnhookFunType = int (*)(void* func);
 using NativeOnModuleLoaded = void (*)(const char* name, void* handle);
 
@@ -54,6 +54,7 @@ NativeOnModuleLoaded native_init(const NativeAPIEntries* entries) {
     if (!entries || !IsTargetHomeProcess()) {
         return nullptr;
     }
+    bigfolder::BigFolderPatcher::SetHookFunction(entries->hook_func);
     __android_log_print(
         ANDROID_LOG_INFO,
         "HyperBigFolder",

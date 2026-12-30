@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 #include <cerrno>
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -72,6 +73,7 @@ struct RuntimeState {
     AnalyzedLibApp analysis {};
     std::string static_tweaks_report;
     int static_tweaks_applied = 0;
+    std::string madvise_guard_status = "not_installed";
 };
 
 RuntimeState& State() {
@@ -100,6 +102,166 @@ size_t PageSize() {
 
 inline uintptr_t UntagAddr(uintptr_t addr) {
     return addr & 0x00FFFFFFFFFFFFFFULL;
+}
+
+constexpr size_t kMaxProtectedPages = 128;
+std::atomic<size_t> g_protected_page_count{0};
+uintptr_t g_protected_pages[kMaxProtectedPages] = {};
+std::atomic<uint64_t> g_madvise_retained_events{0};
+std::atomic<uint64_t> g_madvise_retained_pages{0};
+std::atomic<bool> g_protected_table_full_logged{false};
+
+using MadviseFn = int (*)(void*, size_t, int);
+std::atomic<MadviseFn> g_orig_madvise{nullptr};
+std::atomic<HookFunType> g_hook_func{nullptr};
+std::atomic<bool> g_madvise_guard_installed{false};
+
+// Must be called while holding State().mu (single-writer).
+void RegisterProtectedRange(uintptr_t addr, size_t len) {
+    if (len == 0) return;
+    const size_t ps = PageSize();
+    const uintptr_t untagged = UntagAddr(addr);
+    if (untagged == 0 || untagged + len < untagged) return;
+    const uintptr_t start = untagged & ~(ps - 1);
+    const uintptr_t end_raw = untagged + len;
+    const uintptr_t end = (end_raw + ps - 1) & ~(ps - 1);
+    if (end < start) return;
+
+    for (uintptr_t p = start; p < end; p += ps) {
+        const size_t n = g_protected_page_count.load(std::memory_order_relaxed);
+        bool exists = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (g_protected_pages[i] == p) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) continue;
+        if (n < kMaxProtectedPages) {
+            g_protected_pages[n] = p;
+            g_protected_page_count.store(n + 1, std::memory_order_release);
+        } else if (!g_protected_table_full_logged.exchange(true, std::memory_order_relaxed)) {
+            LOGW("Protected page table full (%zu)", kMaxProtectedPages);
+        }
+    }
+}
+
+int HookMadvise(void* addr, size_t length, int advice) {
+    const MadviseFn orig = g_orig_madvise.load(std::memory_order_acquire);
+    if (!orig) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (advice != MADV_DONTNEED || !addr || length == 0) {
+        return orig(addr, length, advice);
+    }
+    const size_t count = g_protected_page_count.load(std::memory_order_acquire);
+    if (count == 0) {
+        return orig(addr, length, advice);
+    }
+
+    const size_t ps = PageSize();
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t tag_bits = raw & ~0x00FFFFFFFFFFFFFFULL;
+    const uintptr_t req_start = UntagAddr(raw);
+    if ((req_start & (ps - 1)) != 0 || req_start + length < req_start) {
+        return orig(addr, length, advice);
+    }
+    const uintptr_t req_end = req_start + length;
+    uintptr_t req_end_aligned = (req_end + ps - 1) & ~(ps - 1);
+    if (req_end_aligned < req_end) {
+        req_end_aligned = req_end;
+    }
+
+    uintptr_t hits[kMaxProtectedPages];
+    size_t hit_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t p = g_protected_pages[i];
+        if (p < req_end_aligned && (p + ps) > req_start) {
+            hits[hit_count++] = p;
+        }
+    }
+    if (hit_count == 0) {
+        return orig(addr, length, advice);
+    }
+
+    for (size_t i = 1; i < hit_count; ++i) {
+        const uintptr_t key = hits[i];
+        size_t j = i;
+        while (j > 0 && hits[j - 1] > key) {
+            hits[j] = hits[j - 1];
+            --j;
+        }
+        hits[j] = key;
+    }
+
+    uintptr_t cur = req_start;
+    for (size_t i = 0; i < hit_count; ++i) {
+        const uintptr_t p = hits[i];
+        if (p > cur) {
+            const int rc = orig(reinterpret_cast<void*>(tag_bits | cur), p - cur, advice);
+            if (rc != 0) return rc;
+        }
+        const uintptr_t next = p + ps;
+        if (next > cur) {
+            cur = (next < req_end) ? next : req_end;
+        }
+    }
+    if (cur < req_end) {
+        const int rc = orig(reinterpret_cast<void*>(tag_bits | cur), req_end - cur, advice);
+        if (rc != 0) return rc;
+    }
+
+    const int saved_errno = errno;
+    const uint64_t ev = g_madvise_retained_events.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_madvise_retained_pages.fetch_add(hit_count, std::memory_order_relaxed);
+    if (ev <= 5 || (ev % 50) == 0) {
+        LOGI("madvise guard retained %zu protected page(s) from MADV_DONTNEED (range=%#lx+%zu, events=%llu)",
+             hit_count,
+             static_cast<unsigned long>(req_start),
+             length,
+             static_cast<unsigned long long>(ev));
+    }
+    errno = saved_errno;
+    return 0;
+}
+
+bool EnsureMadviseGuardInstalled(std::string* status_out) {
+    if (g_madvise_guard_installed.load(std::memory_order_acquire)) {
+        if (status_out) *status_out = "ok";
+        return true;
+    }
+    const HookFunType hook_fn = g_hook_func.load(std::memory_order_acquire);
+    if (!hook_fn) {
+        if (status_out) *status_out = "no_hook_api";
+        LOGW("madvise guard unavailable: LSPosed native hook_func is null");
+        return false;
+    }
+    void* sym = dlsym(RTLD_DEFAULT, "madvise");
+    if (!sym) {
+        if (status_out) *status_out = "dlsym_failed";
+        LOGW("madvise guard unavailable: dlsym(RTLD_DEFAULT, \"madvise\") returned null");
+        return false;
+    }
+    void* backup = nullptr;
+    const int rc = hook_fn(sym, reinterpret_cast<void*>(&HookMadvise), &backup);
+    if (rc != 0 || !backup) {
+        if (status_out) *status_out = "hook_failed(" + std::to_string(rc) + ")";
+        LOGW("madvise guard hook failed (rc=%d, backup=%p)", rc, backup);
+        return false;
+    }
+    g_orig_madvise.store(reinterpret_cast<MadviseFn>(backup), std::memory_order_release);
+    g_madvise_guard_installed.store(true, std::memory_order_release);
+    LOGI("madvise reclaim guard active on libc madvise=%p (backup=%p)", sym, backup);
+    if (status_out) *status_out = "ok";
+    return true;
+}
+
+std::string FormatMadviseGuardStatus(const std::string& guard_status) {
+    std::ostringstream oss;
+    oss << "madvise_guard=" << guard_status << "\n"
+        << "protected_pages=" << g_protected_page_count.load(std::memory_order_relaxed) << "\n";
+    return oss.str();
 }
 
 bool WriteCodeBytes(uintptr_t addr, const void* data, size_t len) {
@@ -280,6 +442,7 @@ int ApplyStaticTweaks(
         for (const auto& rp : plan.rodata_patches) {
             auto& t = tallies[idx_of(rp.feature)];
             if (WriteRodataBytesVerified(vmas, load_bias + rp.va, rp.expected_orig, rp.replacement)) {
+                RegisterProtectedRange(load_bias + rp.va, rp.replacement.size());
                 ++applied;
                 ++t.applied;
             } else {
@@ -302,6 +465,7 @@ int ApplyStaticTweaks(
             continue;
         }
         if (PatchSingleInsnVerified(load_bias + cp.va, cp.expected_orig, cp.replacement)) {
+            RegisterProtectedRange(load_bias + cp.va, sizeof(uint32_t));
             ++applied;
             ++t.applied;
         } else {
@@ -480,6 +644,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                 std::memcpy(cur, reinterpret_cast<const void*>(load_bias + anim.is_2x2_4_mapping_va), sizeof(cur));
                 if (cur[0] == anim.is_2x2_4_mapping_orig0 && cur[1] == anim.is_2x2_4_mapping_orig1) {
                     if (WriteCodeBytes(load_bias + anim.is_2x2_4_mapping_va, false_ret, sizeof(false_ret))) {
+                        RegisterProtectedRange(load_bias + anim.is_2x2_4_mapping_va, sizeof(false_ret));
                         ++count;
                     }
                 }
@@ -490,6 +655,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                         load_bias + anim.exact_full_2x2_4_cmp_va,
                         anim.exact_full_2x2_4_orig,
                         EncodeCmpW0Imm12(0x20))) {
+                    RegisterProtectedRange(load_bias + anim.exact_full_2x2_4_cmp_va, sizeof(uint32_t));
                     ++count;
                 }
             }
@@ -500,6 +666,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                         load_bias + anim.init_loc_0x15_patch_va,
                         anim.init_loc_0x15_orig,
                         br_insn)) {
+                    RegisterProtectedRange(load_bias + anim.init_loc_0x15_patch_va, sizeof(uint32_t));
                     ++count;
                 }
             }
@@ -509,6 +676,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                         load_bias + anim.exact_full_2x2_9_cmp_va,
                         anim.exact_full_2x2_9_orig,
                         EncodeCmpW0Imm12(0x20))) {
+                    RegisterProtectedRange(load_bias + anim.exact_full_2x2_9_cmp_va, sizeof(uint32_t));
                     ++count;
                 }
             }
@@ -519,6 +687,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                         load_bias + anim.init_loc_0x16_patch_va,
                         anim.init_loc_0x16_orig,
                         br_insn)) {
+                    RegisterProtectedRange(load_bias + anim.init_loc_0x16_patch_va, sizeof(uint32_t));
                     ++count;
                 }
             }
@@ -539,6 +708,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                         load_bias + anim.exact_full_4x2_10_cmp_va,
                         anim.exact_full_4x2_10_orig,
                         EncodeCmpW0Imm12(0x10))) {
+                    RegisterProtectedRange(load_bias + anim.exact_full_4x2_10_cmp_va, sizeof(uint32_t));
                     patched_shared_35_full = true;
                     ++count;
                 }
@@ -548,10 +718,16 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                     load_bias + anim.init_loc_0x35_mov_va,
                     anim.init_loc_0x35_mov_orig,
                     EncodeMovXRegImm16(3, 7));
+                if (ok1) {
+                    RegisterProtectedRange(load_bias + anim.init_loc_0x35_mov_va, sizeof(uint32_t));
+                }
                 bool ok2 = PatchSingleInsnVerified(
                     load_bias + anim.init_loc_0x35_cmp_va,
                     anim.init_loc_0x35_cmp_orig,
                     EncodeCmpXRegImm12(4, 8));
+                if (ok2) {
+                    RegisterProtectedRange(load_bias + anim.init_loc_0x35_cmp_va, sizeof(uint32_t));
+                }
                 if (ok1 && ok2) {
                     patched_shared_35_loc = true;
                     ++count;
@@ -574,6 +750,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                         load_bias + anim.is_1x2_2x1_mapping_bne34_va,
                         anim.is_1x2_2x1_mapping_bne34_orig,
                         b_false)) {
+                    RegisterProtectedRange(load_bias + anim.is_1x2_2x1_mapping_bne34_va, sizeof(uint32_t));
                     ++count;
                 }
             }
@@ -599,6 +776,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                             load_bias + anim.exact_full_2x1_block.block_va,
                             expected,
                             replacement)) {
+                        RegisterProtectedRange(load_bias + anim.exact_full_2x1_block.block_va, sizeof(expected));
                         ++count;
                     }
                 }
@@ -625,6 +803,7 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
                             load_bias + anim.init_loc_2x1_block.block_va,
                             expected,
                             replacement)) {
+                        RegisterProtectedRange(load_bias + anim.init_loc_2x1_block.block_va, sizeof(expected));
                         ++count;
                     }
                 }
@@ -639,6 +818,10 @@ int ApplyAnimPatches(uintptr_t load_bias, const AnimPatchSites& anim, const BigF
 }
 
 }  // namespace
+
+void BigFolderPatcher::SetHookFunction(HookFunType hook_func) {
+    g_hook_func.store(hook_func, std::memory_order_release);
+}
 
 void BigFolderPatcher::OnLibAppLoaded(const char* loaded_name) {
     auto& st = State();
@@ -715,7 +898,10 @@ void BigFolderPatcher::OnLibAppLoaded(const char* loaded_name) {
              analyze_err.c_str());
     }
 
-    // 2. Apply the 5 static launcher tweaks immediately before Dart executes.
+    // 2. Install madvise(MADV_DONTNEED) guard before applying static tweaks.
+    EnsureMadviseGuardInstalled(&st.madvise_guard_status);
+
+    // 3. Apply the 5 static launcher tweaks immediately before Dart executes.
     TweakPlan tweak_plan {};
     if (BuildTweakPlan(
             reinterpret_cast<const uint8_t*>(lib.load_bias),
@@ -725,14 +911,16 @@ void BigFolderPatcher::OnLibAppLoaded(const char* loaded_name) {
             early_cfg,
             &tweak_plan)) {
         st.static_tweaks_applied = ApplyStaticTweaks(lib.load_bias, tweak_plan, &st.static_tweaks_report);
-        LOGI("Applied %d static launcher tweak patch(es) (cfg=%s): zoom=%s share=%s padBig=%s noCorner=%s cols=%s",
+        LOGI("Applied %d static launcher tweak patch(es) (cfg=%s): zoom=%s share=%s padBig=%s noCorner=%s cols=%s madviseGuard=%s protectedPages=%zu",
              st.static_tweaks_applied,
              early_cfg_source.c_str(),
              tweak_plan.wallpaper_zoom.requested ? (tweak_plan.wallpaper_zoom.ok ? "ok" : tweak_plan.wallpaper_zoom.detail.c_str()) : "off",
              tweak_plan.share_menu.requested ? (tweak_plan.share_menu.ok ? "ok" : tweak_plan.share_menu.detail.c_str()) : "off",
              tweak_plan.pad_big_folder.requested ? (tweak_plan.pad_big_folder.ok ? "ok" : tweak_plan.pad_big_folder.detail.c_str()) : "off",
              tweak_plan.no_corner_drag.requested ? (tweak_plan.no_corner_drag.ok ? "ok" : tweak_plan.no_corner_drag.detail.c_str()) : "off",
-             tweak_plan.folder_columns.requested ? (tweak_plan.folder_columns.ok ? "ok" : tweak_plan.folder_columns.detail.c_str()) : "off");
+             tweak_plan.folder_columns.requested ? (tweak_plan.folder_columns.ok ? "ok" : tweak_plan.folder_columns.detail.c_str()) : "off",
+             st.madvise_guard_status.c_str(),
+             g_protected_page_count.load(std::memory_order_relaxed));
     } else {
         st.static_tweaks_report = "static_tweaks=env_probe_failed\n";
         LOGW("BuildTweakPlan failed: Dart environment probe failed");
@@ -743,7 +931,8 @@ void BigFolderPatcher::OnLibAppLoaded(const char* loaded_name) {
     if (!bigfolder_analyzed) {
         WriteStatusFile(
             "state=partial\nreason=analyze_failed\ndetail=" + analyze_err +
-            "\ncfg_source=" + early_cfg_source + "\n" + st.static_tweaks_report);
+            "\ncfg_source=" + early_cfg_source + "\n" +
+            FormatMadviseGuardStatus(st.madvise_guard_status) + st.static_tweaks_report);
         st.prepared = true;
         return;
     }
@@ -772,14 +961,16 @@ void BigFolderPatcher::OnLibAppLoaded(const char* loaded_name) {
              static_cast<unsigned long>(st.get_strategy_runtime_addr));
         WriteStatusFile(
             "state=partial\nreason=trampoline_mprotect_failed\ncfg_source=" +
-            early_cfg_source + "\n" + st.static_tweaks_report);
+            early_cfg_source + "\n" +
+            FormatMadviseGuardStatus(st.madvise_guard_status) + st.static_tweaks_report);
         st.prepared = true;
         return;
     }
 
     st.prepared = true;
     WriteStatusFile(
-        "state=armed\ncfg_source=" + early_cfg_source + "\n" + st.static_tweaks_report);
+        "state=armed\ncfg_source=" + early_cfg_source + "\n" +
+        FormatMadviseGuardStatus(st.madvise_guard_status) + st.static_tweaks_report);
     LOGI("Trampoline armed at %#lx (load_bias=%#lx, cids=%zu, colSel=%d, rowSel=%d, maxSel=%d, largeSel=%d)",
          static_cast<unsigned long>(st.get_strategy_runtime_addr),
          static_cast<unsigned long>(st.load_bias),
@@ -901,10 +1092,16 @@ extern "C" uint64_t bigfolder_on_first_strategy_call(uint64_t dispatch_table_ori
     }
     report << "patched_layouts=" << patched_layouts << "\n"
            << "anim_patches=" << anim_count << "\n"
+           << FormatMadviseGuardStatus(st.madvise_guard_status)
            << st.static_tweaks_report;
     WriteStatusFile(report.str());
 
-    LOGI("BigFolder initialization complete: cfg_source=%s layouts=%d anim_patches=%d static_tweaks=%d",
-         cfg_source.c_str(), patched_layouts, anim_count, st.static_tweaks_applied);
+    LOGI("BigFolder initialization complete: cfg_source=%s layouts=%d anim_patches=%d static_tweaks=%d madvise_guard=%s protected_pages=%zu",
+         cfg_source.c_str(),
+         patched_layouts,
+         anim_count,
+         st.static_tweaks_applied,
+         st.madvise_guard_status.c_str(),
+         g_protected_page_count.load(std::memory_order_relaxed));
     return orig_entry;
 }
